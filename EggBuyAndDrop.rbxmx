@@ -1,0 +1,702 @@
+<roblox xmlns:xmime="http://www.w3.org/2005/05/xmlmime" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://www.roblox.com/roblox.xsd" version="4"><Meta name="ExplicitAutoJoints">true</Meta><Item class="Model" referent="RBX7"><Properties><string name="Name">EggBuyAndDrop (ungroup me)</string></Properties><Item class="Model" referent="RBX3"><Properties><string name="Name">2 Put in ServerScriptService</string></Properties><Item class="Script" referent="RBX1"><Properties><string name="Name">EggCarryHandler</string><ProtectedString name="Source"><![CDATA[local Players = game:GetService("Players")
+local ServerStorage = game:GetService("ServerStorage")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local ProximityPromptService = game:GetService("ProximityPromptService")
+
+local ItemUtil = require(ServerStorage:WaitForChild("ItemUtil"))
+local Inventory = require(ServerStorage:WaitForChild("Inventory"))
+local Service = require(ServerStorage:WaitForChild("PlacementService"))
+local NumberFormat = require(ReplicatedStorage:WaitForChild("NumberFormat"))
+
+local BasesFolder = workspace:WaitForChild("Bases")
+local EggsFolder = workspace:WaitForChild("Eggs")
+
+-- SETTINGS
+local COLLECT_PART_NAME = "CollectPart"
+local CARRY_OFFSET = CFrame.new(0, 0, -3)
+local CARRY_ANIMATION_ID = "" -- paste your carry animation here, example: "rbxassetid://1234567890"
+local PICKUP_HOLD_TIME = 3    -- seconds to hold to pick up a DROPPED egg (free)
+local DROPPED_LIFETIME = 90   -- a dropped egg disappears after this many seconds
+local DROP_DISTANCE = 4       -- how far in front of the player the egg is dropped
+
+-- REMOTES (the client scripts DropGui and NoticeGui use these)
+local remotes = Instance.new("Folder")
+remotes.Name = "EggRemotes"
+remotes.Parent = ReplicatedStorage
+
+local DropEgg = Instance.new("RemoteEvent")
+DropEgg.Name = "DropEgg"
+DropEgg.Parent = remotes
+
+local Notice = Instance.new("RemoteEvent")
+Notice.Name = "Notice"
+Notice.Parent = remotes
+
+local carrying = {}    -- [player] = {Egg, Weld, BaseC0}
+local carryTracks = {} -- [player] = AnimationTrack
+local lastDrop = {}    -- [player] = time
+
+local function notify(player, message)
+    Notice:FireClient(player, message)
+end
+
+local function playCarryAnimation(player)
+    if CARRY_ANIMATION_ID == "" then return end
+
+    local character = player.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    local animator = humanoid and humanoid:FindFirstChildOfClass("Animator")
+
+    if not animator then return end
+
+    local animation = Instance.new("Animation")
+    animation.AnimationId = CARRY_ANIMATION_ID
+
+    local track = animator:LoadAnimation(animation)
+    track.Priority = Enum.AnimationPriority.Action
+    track.Looped = true
+    track:Play(0.2)
+
+    carryTracks[player] = track
+end
+
+local function stopCarryAnimation(player)
+    local track = carryTracks[player]
+
+    if track then
+        track:Stop(0.2)
+        track:Destroy()
+        carryTracks[player] = nil
+    end
+end
+
+-- Removes the carried egg completely
+local function clearCarrying(player)
+    local data = carrying[player]
+
+    if data and data.Egg then
+        data.Egg:Destroy()
+    end
+
+    carrying[player] = nil
+    player:SetAttribute("CarryingEgg", nil)
+    stopCarryAnimation(player)
+end
+
+-- Takes an egg (from the conveyor after buying it, or a dropped one) and carries it
+-- Returns true when the player is now carrying it
+local function pickUpEgg(player, egg)
+    if carrying[player] then return false end
+
+    -- a carried egg can not be taken, but a dropped one can
+    if egg:GetAttribute("Carried") and not egg:GetAttribute("Dropped") then return false end
+
+    if not player:GetAttribute("BaseName") then return false end
+
+    local character = player.Character
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+
+    if not root or not humanoid or humanoid.Health <= 0 then return false end
+
+    local main = ItemUtil.getMainPart(egg)
+    if not main then return false end
+
+    -- claim it right away (nobody else can take it, the conveyor stops moving it)
+    egg:SetAttribute("Carried", true)
+    egg:SetAttribute("Dropped", false)
+    player:SetAttribute("CarryingEgg", egg:GetAttribute("EggName") or "Egg")
+
+    for _, object in ipairs(egg:GetDescendants()) do
+        if object:IsA("ProximityPrompt") then
+            object:Destroy()
+        elseif object.Name == "PriceLabel" and object:IsA("GuiObject") then
+            object.Visible = false
+        end
+    end
+
+    for _, object in ipairs(egg:GetDescendants()) do
+        if object:IsA("BasePart") and object ~= main then
+            ItemUtil.weldParts(main, object)
+        end
+    end
+
+    egg:PivotTo(root.CFrame * CARRY_OFFSET)
+    local carryWeld = ItemUtil.weldParts(root, main)
+
+    egg.Parent = character
+    ItemUtil.prepareParts(egg, false)
+
+    carrying[player] = {
+        Egg = egg,
+        Weld = carryWeld,
+        BaseC0 = carryWeld.C0,
+    }
+
+    playCarryAnimation(player)
+
+    return true
+end
+
+-- BUYING (eggs on the conveyor cost money)
+local function buyEgg(player, egg)
+    if egg:GetAttribute("Carried") then return end
+
+    if carrying[player] then
+        notify(player, "You are already carrying an egg!")
+        return
+    end
+
+    local price = egg:GetAttribute("Price") or 0
+    local money = player:FindFirstChild("MoneyAmount")
+
+    if not money then return end
+
+    if money.Value < price then
+        notify(player, "Not enough money! You need $" .. NumberFormat.format(price))
+        return
+    end
+
+    if pickUpEgg(player, egg) then
+        money.Value -= price
+        notify(player, "Bought " .. (egg:GetAttribute("EggName") or "Egg")
+            .. " for $" .. NumberFormat.format(price) .. "! Carry it to your base.")
+    end
+end
+
+-- DROPPING
+local function findGround(root, character)
+    local ignore = {character, EggsFolder}
+
+    for _, offset in ipairs({CFrame.new(0, 0, -DROP_DISTANCE), CFrame.new(0, 0, 0)}) do
+        local origin = (root.CFrame * offset).Position + Vector3.new(0, 3, 0)
+        local ray = Ray.new(origin, Vector3.new(0, -40, 0))
+        local hit, position = workspace:FindPartOnRayWithIgnoreList(ray, ignore)
+
+        if hit then
+            return position
+        end
+    end
+
+    return root.Position - Vector3.new(0, 3, 0)
+end
+
+local function addDroppedPrompt(egg)
+    local main = ItemUtil.getMainPart(egg)
+    if not main then return end
+
+    local prompt = Instance.new("ProximityPrompt")
+    prompt.Name = "PickupPrompt"
+    prompt.ActionText = "Pick Up"
+    prompt.ObjectText = (egg:GetAttribute("EggName") or "Egg") .. " (dropped)"
+    prompt.HoldDuration = PICKUP_HOLD_TIME
+    prompt.MaxActivationDistance = 10
+    prompt.RequiresLineOfSight = false
+    prompt.KeyboardKeyCode = Enum.KeyCode.E
+    prompt.Parent = main
+end
+
+local function dropEgg(player)
+    local data = carrying[player]
+    if not data then return end
+
+    local egg = data.Egg
+    local character = player.Character
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+
+    if not root or not egg or not egg.Parent then
+        clearCarrying(player)
+        return
+    end
+
+    local position = findGround(root, character)
+
+    carrying[player] = nil
+    player:SetAttribute("CarryingEgg", nil)
+    stopCarryAnimation(player)
+
+    -- let go of the player
+    if data.Weld then
+        data.Weld:Destroy()
+    end
+
+    for _, object in ipairs(egg:GetDescendants()) do
+        if object:IsA("Weld") then
+            object:Destroy()
+        end
+    end
+
+    egg.Parent = EggsFolder
+    ItemUtil.prepareParts(egg, true)
+
+    -- put the egg on the ground
+    egg:PivotTo(CFrame.new(position))
+    local boxCFrame, boxSize = egg:GetBoundingBox()
+    local bottom = boxCFrame.Position.Y - boxSize.Y / 2
+    egg:PivotTo(egg:GetPivot() + Vector3.new(0, position.Y - bottom, 0))
+
+    local dropId = (egg:GetAttribute("DropId") or 0) + 1
+    egg:SetAttribute("DropId", dropId)
+    egg:SetAttribute("Dropped", true)
+
+    task.spawn(function()
+        -- little hop when it lands
+        local base = egg:GetPivot()
+        local started = os.clock()
+
+        while egg.Parent and egg:GetAttribute("DropId") == dropId do
+            local alpha = (os.clock() - started) / 0.4
+
+            if alpha >= 1 then break end
+
+            egg:PivotTo(base * CFrame.new(0, math.sin(alpha * math.pi) * 2, 0))
+            task.wait()
+        end
+
+        if not egg.Parent or egg:GetAttribute("DropId") ~= dropId or not egg:GetAttribute("Dropped") then
+            return
+        end
+
+        egg:PivotTo(base)
+        addDroppedPrompt(egg)
+    end)
+
+    -- a dropped egg that nobody takes disappears
+    task.delay(DROPPED_LIFETIME, function()
+        if egg.Parent and egg:GetAttribute("Dropped") and egg:GetAttribute("DropId") == dropId then
+            egg:Destroy()
+        end
+    end)
+end
+
+DropEgg.OnServerEvent:Connect(function(player)
+    local now = os.clock()
+
+    if lastDrop[player] and now - lastDrop[player] < 0.5 then return end
+    lastDrop[player] = now
+
+    dropEgg(player)
+end)
+
+-- COLLECT (touch CollectPart on your own base to turn the egg into a Tool)
+local function setupCollectPart(base, collectPart)
+    collectPart.Touched:Connect(function(hit)
+        local player = Players:GetPlayerFromCharacter(hit.Parent)
+        if not player then return end
+
+        if base:GetAttribute("OwnerUserId") ~= player.UserId then return end
+
+        local data = carrying[player]
+        if not data then return end
+
+        local egg = data.Egg
+
+        local item = {
+            Kind = "Egg",
+            ModelName = egg:GetAttribute("ModelName"),
+            ItemName = egg:GetAttribute("EggName") or "Egg",
+            Rarity = egg:GetAttribute("Rarity") or "Common",
+        }
+
+        clearCarrying(player)
+        Inventory.giveItem(player, item)
+    end)
+end
+
+local function setupBase(base)
+    for _, object in ipairs(base:GetDescendants()) do
+        if object:IsA("BasePart") and Service.nameMatches(object, COLLECT_PART_NAME) then
+            setupCollectPart(base, object)
+        end
+    end
+end
+
+for _, base in ipairs(BasesFolder:GetChildren()) do
+    setupBase(base)
+end
+
+BasesFolder.ChildAdded:Connect(setupBase)
+
+-- PROMPTS: BuyPrompt = conveyor egg (costs money), PickupPrompt = dropped egg (free)
+ProximityPromptService.PromptTriggered:Connect(function(prompt, player)
+    if prompt.Name ~= "BuyPrompt" and prompt.Name ~= "PickupPrompt" then return end
+
+    local egg = prompt.Parent
+
+    while egg and egg.Parent ~= EggsFolder do
+        egg = egg.Parent
+    end
+
+    if not egg or not egg:IsA("Model") then return end
+
+    if prompt.Name == "BuyPrompt" then
+        buyEgg(player, egg)
+
+    elseif egg:GetAttribute("Dropped") then
+        if carrying[player] then
+            notify(player, "You are already carrying an egg!")
+        else
+            pickUpEgg(player, egg)
+        end
+    end
+end)
+
+-- PLAYERS: drop the egg when the player dies, remove it when they leave
+local function trackPlayer(player)
+    local function onCharacter(character)
+        local humanoid = character:WaitForChild("Humanoid", 10)
+
+        if humanoid then
+            humanoid.Died:Connect(function()
+                dropEgg(player)
+            end)
+        end
+    end
+
+    player.CharacterAdded:Connect(onCharacter)
+
+    if player.Character then
+        task.spawn(onCharacter, player.Character)
+    end
+
+    player.CharacterRemoving:Connect(function()
+        clearCarrying(player)
+    end)
+end
+
+Players.PlayerAdded:Connect(trackPlayer)
+
+for _, player in ipairs(Players:GetPlayers()) do
+    trackPlayer(player)
+end
+
+Players.PlayerRemoving:Connect(function(player)
+    clearCarrying(player)
+    lastDrop[player] = nil
+end)
+
+-- carried egg bobs and spins
+task.spawn(function()
+    while true do
+        task.wait(0.05)
+
+        local t = os.clock()
+
+        for _, data in pairs(carrying) do
+            if data.Weld and data.Weld.Parent then
+                data.Weld.C0 = data.BaseC0
+                    * CFrame.new(0, math.sin(t * 4) * 0.25, 0)
+                    * CFrame.Angles(0, t * 2, 0)
+            end
+        end
+    end
+end)
+]]></ProtectedString></Properties></Item><Item class="Script" referent="RBX2"><Properties><string name="Name">EggConveyor</string><ProtectedString name="Source"><![CDATA[local TweenService = game:GetService("TweenService")
+local ServerStorage = game:GetService("ServerStorage")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local NumberFormat = require(ReplicatedStorage:WaitForChild("NumberFormat"))
+
+-- OBJECTS
+local Part1 = workspace:WaitForChild("Part1")
+local Part2 = workspace:WaitForChild("Part2")
+local EggsFolder = workspace:WaitForChild("Eggs")
+
+local EggModels = ServerStorage:WaitForChild("EggModels")
+local BillboardTemplate = ServerStorage:WaitForChild("BillboardTemplate")
+
+-- SETTINGS
+local SPAWN_DELAY = 2
+local TRAVEL_TIME = 24
+local BILLBOARD_HEIGHT = 1.5
+local BUY_HOLD_TIME = 3 -- seconds the player holds the prompt to buy the egg
+
+-- EGG CONFIGURATION (Price = what the player pays to carry it)
+local Eggs = {
+    {
+        Name = "Basic Egg",
+        Model = "BasicEgg",
+        Rarity = "Common",
+        Chance = 50,
+        Price = 100,
+        Color = Color3.fromRGB(170,170,170)
+    },
+
+    {
+        Name = "Forest Egg",
+        Model = "ForestEgg",
+        Rarity = "Uncommon",
+        Chance = 25,
+        Price = 250,
+        Color = Color3.fromRGB(50,220,80)
+    }
+}
+
+-- RANDOM EGG
+local function getRandomEgg()
+    local number = math.random() * 100
+    local currentChance = 0
+
+    for _, data in ipairs(Eggs) do
+        currentChance += data.Chance
+
+        if number <= currentChance then
+            return data
+        end
+    end
+
+    return Eggs[1]
+end
+
+-- ADD BILLBOARD ABOVE EGG
+local function addBillboard(egg, data)
+
+    local billboardSource =
+    BillboardTemplate:FindFirstChildWhichIsA("BillboardGui")
+
+    if not billboardSource then
+        warn("BillboardGui missing from BillboardTemplate!")
+        return
+    end
+
+    local billboard = billboardSource:Clone()
+
+    local _, size = egg:GetBoundingBox()
+
+    billboard.Adornee = nil
+    billboard.StudsOffset = Vector3.new(
+    0,
+    size.Y / 2 + BILLBOARD_HEIGHT,
+    0
+    )
+
+    local mainPart = egg.PrimaryPart
+    or egg:FindFirstChildWhichIsA("BasePart", true)
+
+    if not mainPart then
+        warn("Egg model has no BasePart!")
+        billboard:Destroy()
+        return
+    end
+
+    billboard.Adornee = mainPart
+    billboard.Parent = mainPart
+
+    local nameLabel = billboard:FindFirstChild("NameLabel", true)
+    local rarityLabel = billboard:FindFirstChild("RarityLabel", true)
+    local timerLabel = billboard:FindFirstChild("TimerLabel", true)
+    local priceLabel = billboard:FindFirstChild("PriceLabel", true) -- optional, add it to your BillboardTemplate
+
+    if nameLabel then
+        nameLabel.Text = data.Name
+    end
+
+    if rarityLabel then
+        rarityLabel.Text = data.Rarity
+        rarityLabel.TextColor3 = data.Color
+    end
+
+    -- timer only shows once the egg is placed on a Pet&EggPlacement part
+    if timerLabel then
+        timerLabel.Visible = false
+    end
+
+    if priceLabel then
+        priceLabel.Text = "$" .. NumberFormat.format(data.Price)
+    end
+end
+
+-- ADD BUY PROMPT (hold to buy, the money is taken by EggCarryHandler)
+local function addBuyPrompt(egg, data)
+    local mainPart = egg.PrimaryPart
+    or egg:FindFirstChildWhichIsA("BasePart", true)
+
+    if not mainPart then
+        return
+    end
+
+    local prompt = Instance.new("ProximityPrompt")
+    prompt.Name = "BuyPrompt"
+    prompt.ActionText = "Buy"
+    prompt.ObjectText = data.Name .. "  -  $" .. NumberFormat.format(data.Price)
+    prompt.HoldDuration = BUY_HOLD_TIME
+    prompt.MaxActivationDistance = 10
+    prompt.RequiresLineOfSight = false
+    prompt.KeyboardKeyCode = Enum.KeyCode.E
+    prompt.Parent = mainPart
+end
+
+-- SPAWN EGG
+local function spawnEgg()
+
+    local data = getRandomEgg()
+
+    local template = EggModels:FindFirstChild(data.Model)
+
+    if not template or not template:IsA("Model") then
+        warn("Missing egg model: " .. data.Model)
+        return
+    end
+
+    local egg = template:Clone()
+    egg.Parent = EggsFolder
+
+    for _, object in ipairs(egg:GetDescendants()) do
+        if object:IsA("BasePart") then
+            object.Anchored = true
+            object.CanCollide = false
+        end
+    end
+
+    -- Attributes
+    egg:SetAttribute("EggName", data.Name)
+    egg:SetAttribute("Rarity", data.Rarity)
+    egg:SetAttribute("SpawnChance", data.Chance)
+    egg:SetAttribute("ModelName", data.Model)
+    egg:SetAttribute("Price", data.Price)
+    egg:SetAttribute("Carried", false)
+
+    egg:PivotTo(Part1.CFrame)
+
+    addBillboard(egg, data)
+    addBuyPrompt(egg, data)
+
+    -- Movement
+    local movement = Instance.new("CFrameValue")
+    movement.Value = Part1.CFrame
+
+    local connection =
+    movement:GetPropertyChangedSignal("Value"):Connect(function()
+        -- stop moving the egg once a player bought it
+        if egg.Parent and not egg:GetAttribute("Carried") then
+            egg:PivotTo(movement.Value)
+        end
+    end)
+
+    local tween = TweenService:Create(
+    movement,
+    TweenInfo.new(
+    TRAVEL_TIME,
+    Enum.EasingStyle.Linear
+    ),
+    {Value = Part2.CFrame}
+    )
+
+    tween:Play()
+
+    print(data.Name .. " spawned! Rarity: " .. data.Rarity .. "  Price: " .. data.Price)
+
+    tween.Completed:Connect(function()
+        connection:Disconnect()
+        movement:Destroy()
+
+        -- only remove the egg if nobody bought it
+        if not egg:GetAttribute("Carried") then
+            egg:Destroy()
+        end
+    end)
+end
+
+-- MAIN LOOP
+while true do
+    spawnEgg()
+    task.wait(SPAWN_DELAY)
+end
+]]></ProtectedString></Properties></Item></Item><Item class="Model" referent="RBX6"><Properties><string name="Name">4 Put in StarterPlayerScripts</string></Properties><Item class="LocalScript" referent="RBX4"><Properties><string name="Name">DropGui</string><ProtectedString name="Source"><![CDATA[local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+
+local Helpers = require(ReplicatedStorage:WaitForChild("GuiHelpers"))
+local remotes = ReplicatedStorage:WaitForChild("EggRemotes")
+local DropEgg = remotes:WaitForChild("DropEgg")
+
+local player = Players.LocalPlayer
+
+local DROP_KEY = Enum.KeyCode.G -- keyboard key to drop the egg
+
+Helpers.waitForGui()
+
+-- Your own button named DropButton (optional, good for phones)
+-- It only shows while the player is carrying an egg
+local dropButton = Helpers.find("DropButton")
+
+if dropButton and dropButton:IsA("GuiButton") then
+    Helpers.addPressAnimation(dropButton)
+
+    dropButton.Activated:Connect(function()
+        DropEgg:FireServer()
+    end)
+else
+    dropButton = nil
+end
+
+local function refresh()
+    if dropButton then
+        dropButton.Visible = player:GetAttribute("CarryingEgg") ~= nil
+    end
+end
+
+player:GetAttributeChangedSignal("CarryingEgg"):Connect(refresh)
+refresh()
+
+UserInputService.InputBegan:Connect(function(input, processed)
+    if processed then return end
+
+    if input.KeyCode == DROP_KEY and player:GetAttribute("CarryingEgg") ~= nil then
+        DropEgg:FireServer()
+    end
+end)
+]]></ProtectedString></Properties></Item><Item class="LocalScript" referent="RBX5"><Properties><string name="Name">NoticeGui</string><ProtectedString name="Source"><![CDATA[local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local TweenService = game:GetService("TweenService")
+
+local Helpers = require(ReplicatedStorage:WaitForChild("GuiHelpers"))
+local remotes = ReplicatedStorage:WaitForChild("EggRemotes")
+local Notice = remotes:WaitForChild("Notice")
+
+Helpers.waitForGui()
+
+-- Your own TextLabel named NoticeLabel (shows messages like "Not enough money!")
+local label = Helpers.find("NoticeLabel")
+
+if label then
+    label.Visible = false
+end
+
+local token = 0
+
+Notice.OnClientEvent:Connect(function(message)
+    if not label then return end
+
+    token += 1
+    local mine = token
+
+    label.Text = message
+
+    local scale = Helpers.getScale(label, "PanelScale")
+    scale.Scale = 0
+    label.Visible = true
+
+    TweenService:Create(
+        scale,
+        TweenInfo.new(0.25, Enum.EasingStyle.Back, Enum.EasingDirection.Out),
+        {Scale = 1}
+    ):Play()
+
+    task.wait(2.5)
+
+    if mine ~= token then return end
+
+    local tween = TweenService:Create(
+        scale,
+        TweenInfo.new(0.2, Enum.EasingStyle.Back, Enum.EasingDirection.In),
+        {Scale = 0}
+    )
+
+    tween:Play()
+    tween.Completed:Wait()
+
+    if mine == token then
+        label.Visible = false
+    end
+end)
+]]></ProtectedString></Properties></Item></Item></Item></roblox>
